@@ -1,0 +1,1481 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <gtk/gtk.h>
+#include <stdbool.h>
+
+
+#define MEMORY_SIZE 60
+#define KEY_SIZE 20
+#define VALUE_SIZE 100
+#define MAX_PROCESSES 10
+#define LEVELS 4
+#define MLFQ_LEVELS 4  // Number of priority levels
+
+// Add with other globals
+static int current_level = 0;  // Current priority level being serviced
+static int level_quantums[MLFQ_LEVELS] = {1, 2, 4, 8};  // Quantum for each level
+static int level_counts[MLFQ_LEVELS] = {0};  // Process counts per level
+static int current_quanta_used = 0;
+
+//GUI Declarations
+GtkListStore *process_list_store = NULL;
+GtkListStore *ready_store = NULL;
+GtkListStore *blocked_store = NULL;
+GtkWidget *clockCycleLabel;
+GtkWidget *totalProcessesLabel;
+GtkWidget *quantumEntry;
+GtkWidget *user_input_label;
+GtkWidget *user_output_label;
+GtkWidget *file_label;
+GtkListStore *blocked_resource_store;
+GtkWidget *memory_panel;
+GtkListStore *memory_store = NULL;
+GtkWidget *algorithmLabel; // Declare globally
+const char *selectedAlgorithm = "FCFS";
+GtkTextBuffer *log_buffer, *event_buffer;
+static int rr_current_quanta_used = 0;
+GtkTextBuffer *exec_log_buffer;
+GtkWidget *exec_log_view;
+GtkTextTag *error_tag, *warning_tag, *info_tag;
+
+int clock_cycle = 0;
+gboolean is_running = FALSE;
+gboolean auto_mode = FALSE;
+guint auto_timer_id = 0;
+
+void update_process_list();
+void update_labels();
+void update_ready_queue();
+void update_blocked_queue();
+void run_selected_scheduler();
+void update_resource_panel();
+void update_memory_display();
+void append_to_event(const char *message);
+void log_execution(int pid, const char *instruction, const char *reaction);
+void on_stop_clicked(GtkWidget *widget, gpointer data);
+
+
+typedef struct {
+    int processID;
+    char state[10];
+    int priority;
+    int programCounter;
+    int lowerBound;
+    int upperBound;
+    int arrivalTime;
+    char programFile[50];
+    int queueTime;
+} PCB;
+
+void sync_process_to_list(PCB *p);
+
+typedef struct {
+    char key[KEY_SIZE];
+    char value[VALUE_SIZE];
+    int occupied;
+} MemoryCell;
+
+MemoryCell memory[MEMORY_SIZE];
+
+typedef struct {
+    char resourceName[20];
+    int locked;
+    PCB* blockedQueue[MAX_PROCESSES];
+    int blockedCount;
+} Mutex;
+
+int clock1 = 0;
+
+Mutex userInputMutex = {"userInput", 0, {}, 0};
+Mutex userOutputMutex = {"userOutput", 0, {}, 0};
+Mutex fileMutex = {"file", 0, {}, 0};
+
+PCB processList[MAX_PROCESSES];
+int processCount = 0;
+
+PCB readyQueue[MAX_PROCESSES];
+int readyCount = 0;
+
+PCB readyQueues[LEVELS][MAX_PROCESSES];
+int readyCounts[LEVELS] = {0};
+
+PCB blockedQueue[MAX_PROCESSES];
+int blockedCount = 0;
+
+void initMemory() {
+    for (int i = 0; i < MEMORY_SIZE; i++) {
+        memory[i].occupied = 0;
+        strcpy(memory[i].key, "");
+        strcpy(memory[i].value, "");
+    }
+}
+
+void storeInMemory(int index, const char* key, const char* value) {
+    strcpy(memory[index].key, key);
+    strcpy(memory[index].value, value);
+    memory[index].occupied = 1;
+}
+
+void setProcessVar(PCB* process, const char* varName, const char* value) {
+    for (int i = process->lowerBound; i <= process->upperBound; i++) {
+        if (strcmp(memory[i].key, varName) == 0) {
+            strncpy(memory[i].value, value, VALUE_SIZE);
+            return;
+        }
+    }
+    for (int i = process->lowerBound; i <= process->upperBound; i++) {
+        if (!memory[i].occupied) {
+            storeInMemory(i, varName, value);
+            return;
+        }
+    }
+}
+
+const char* getProcessVar(PCB* process, const char* varName) {
+    for (int i = process->lowerBound; i <= process->upperBound; i++) {
+        if (memory[i].occupied && strcmp(memory[i].key, varName) == 0) {
+            return memory[i].value;
+        }
+    }
+    return NULL;
+}
+
+void semWait(Mutex* mutex, PCB* process) {
+    char reaction[100];
+    char lineKey[KEY_SIZE];
+    snprintf(lineKey, sizeof(lineKey), "line_%d", process->programCounter);
+    if (mutex->locked == 0) {
+        mutex->locked = 1;
+        printf("Process %d acquired %s\n", process->processID, mutex->resourceName);
+        sprintf(reaction,"acquired %s\n", mutex->resourceName);
+    } else {
+        mutex->blockedQueue[mutex->blockedCount++] = process;
+        blockedQueue[blockedCount++] = *process;
+        strcpy(process->state, "Blocked");
+        printf("Process %d blocked for %s\n", process->processID, mutex->resourceName);
+        sprintf(reaction,"blocked for %s\n", mutex->resourceName);
+    }
+    update_resource_panel();
+    log_execution(process->processID,lineKey, reaction);
+}
+
+void semSignal(Mutex* mutex ,PCB* processLog) {
+    char reaction[100];
+    char lineKey[KEY_SIZE];
+    snprintf(lineKey, sizeof(lineKey), "line_%d", processLog->programCounter);
+    if (mutex->blockedCount == 0) {
+        mutex->locked = 0;
+        printf("%s unlocked\n", mutex->resourceName);
+        sprintf(reaction,"%s unlocked\n", mutex->resourceName);
+        log_execution(processLog->processID,lineKey, reaction);
+        update_resource_panel();
+        return;
+    }
+    reaction[0]='\0';
+    int hi = 0;
+    for (int i = 1; i < mutex->blockedCount; i++) {
+        if (mutex->blockedQueue[i]->priority < mutex->blockedQueue[hi]->priority)
+            hi = i;
+    }
+
+    PCB* unblocked = mutex->blockedQueue[hi];
+    strcpy(unblocked->state, "Ready");
+    printf("Process %d unblocked for %s\n", unblocked->processID, mutex->resourceName);
+    sprintf(reaction,"unblocked for %s\n", mutex->resourceName);
+    log_execution(unblocked->processID,lineKey, reaction);
+
+    for (int i = hi; i < mutex->blockedCount - 1; i++) {
+        mutex->blockedQueue[i] = mutex->blockedQueue[i + 1];
+    }
+    mutex->blockedCount--;
+
+    update_resource_panel();
+
+    for (int i = 0; i < blockedCount; i++) {
+        if (blockedQueue[i].processID == unblocked->processID) {
+            blockedQueue[i].queueTime=0;
+            for (int j = i; j < blockedCount - 1; j++) {
+                blockedQueue[j] = blockedQueue[j + 1];
+            }
+            blockedCount--;
+            break;
+        }
+    }
+
+    update_resource_panel();
+
+    int pri = unblocked->priority;
+    readyQueues[pri][readyCounts[pri]++] = *unblocked;
+
+    mutex->locked = 1;
+}
+
+void show_input_dialog(const char* prompt, char* output, int output_size) {
+    GtkWidget *dialog, *content_area, *entry, *label;
+    gint result;
+
+    // Create the dialog
+    dialog = gtk_dialog_new_with_buttons("Process Input",
+                                        GTK_WINDOW(gtk_widget_get_toplevel(GTK_WIDGET(memory_panel))),  // Parent window
+                                        GTK_DIALOG_MODAL,
+                                        "OK", GTK_RESPONSE_ACCEPT,
+                                        "Cancel", GTK_RESPONSE_REJECT,
+                                        NULL);
+
+    content_area = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
+
+    // Add prompt label
+    label = gtk_label_new(prompt);
+    gtk_box_pack_start(GTK_BOX(content_area), label, FALSE, FALSE, 5);
+
+    // Add entry field
+    entry = gtk_entry_new();
+    gtk_box_pack_start(GTK_BOX(content_area), entry, TRUE, TRUE, 5);
+    gtk_widget_show_all(dialog);
+
+    // Run the dialog
+    result = gtk_dialog_run(GTK_DIALOG(dialog));
+    if (result == GTK_RESPONSE_ACCEPT) {
+        const char *text = gtk_entry_get_text(GTK_ENTRY(entry));
+        strncpy(output, text, output_size - 1);
+        output[output_size - 1] = '\0'; // Ensure null-termination
+    } else {
+        strncpy(output, "(cancelled)", output_size - 1);
+    }
+
+    gtk_widget_destroy(dialog);
+
+    // Process pending events to keep GUI responsive
+    while (gtk_events_pending())
+        gtk_main_iteration();
+}
+
+void execNextInstruction(PCB* process) {
+    char lineKey[KEY_SIZE];
+    snprintf(lineKey, sizeof(lineKey), "line_%d", process->programCounter);
+    const char* line = getProcessVar(process, lineKey);
+    char reaction[100];
+    if (!line) return;
+
+    printf("Time %d: Process %d executing: %s", clock1, process->processID, line);
+    //sprintf(reaction,"Time %d: Process %d executing: %s", clock1, process->processID, line)
+    //log_execution(process->processID,lineKey, reaction);
+    reaction[0]='\0';
+
+    char cmd[20], arg1[100], arg2[100], arg3[100];
+    sscanf(line, "%s %s %s %s", cmd, arg1, arg2, arg3);
+    
+    if (strcmp(cmd, "assign") == 0) {
+        char value[100];
+        if(strcmp(arg2, "input") == 0){
+            // Show GTK input dialog instead of console input
+            char prompt[150];
+            snprintf(prompt, sizeof(prompt), "Process %d requests input for '%s':", 
+                    process->processID, arg1);
+            
+            show_input_dialog(prompt, value, sizeof(value));
+            
+            // Log the input
+            char log_msg[256];
+            snprintf(log_msg, sizeof(log_msg), "Process %d assigned '%s' to %s", 
+                    process->processID, value, arg1);
+            log_execution(process->processID,lineKey, log_msg);
+            append_to_event(log_msg);
+        }else if(strcmp(arg2, "readFile") == 0){
+            char buffer[100];
+            FILE* file = fopen(getProcessVar(process,arg3), "r");
+            //printf("Reading from file: '%s'\n", getProcessVar(process,arg3) ? getProcessVar(process,arg3) : "(null)");
+            if (file) {
+                if (fgets(buffer, sizeof(buffer), file)) {
+                    buffer[strcspn(buffer, "\n")] = 0;  // Remove newline
+                    strcpy(value, buffer);             // Assign to value
+                    //printf("DEBUG: Read value '%s' from file\n", value);
+                } else {
+                    strcpy(value, "");  // Empty file
+                }
+                fclose(file);
+            } else {
+                printf("Process %d: Failed to open file '%s'\n", process->processID, getProcessVar(process,arg3));
+                strcpy(value, "(file error)");
+            }
+        }
+        //printf("DEBUG: Setting variable %s to value '%s'\n", arg1, value);
+        setProcessVar(process, arg1, value);
+    } else if (strcmp(cmd, "print") == 0) {
+        const char* val = getProcessVar(process, arg1);
+        printf("Process %d prints: %s\n", process->processID, val ? val : "(null)");
+        sprintf(reaction,"Process %d prints: %s\n", process->processID, val ? val : "(null)");
+        log_execution(process->processID,lineKey, reaction);
+    } else if (strcmp(cmd, "semWait") == 0) {
+        if (strcmp(arg1, "userInput") == 0) semWait(&userInputMutex, process);
+        else if (strcmp(arg1, "userOutput") == 0) semWait(&userOutputMutex, process);
+        else if (strcmp(arg1, "file") == 0) semWait(&fileMutex, process);
+    } else if (strcmp(cmd, "semSignal") == 0) {
+        if (strcmp(arg1, "userInput") == 0) semSignal(&userInputMutex, process);
+        else if (strcmp(arg1, "userOutput") == 0) semSignal(&userOutputMutex, process);
+        else if (strcmp(arg1, "file") == 0) semSignal(&fileMutex, process);
+    }else if (strcmp(cmd, "printFromTo") == 0){
+        reaction[0]='\0';
+        for(int i=atoi(getProcessVar(process,arg1));i<=atoi(getProcessVar(process,arg2));i++){
+            if(i==atoi(getProcessVar(process,arg2))){
+                printf("%d\n",i);
+                char num_str[12];
+                snprintf(num_str, sizeof(num_str), "%d\n", i);
+                strcat(reaction, num_str);
+            }
+            else{
+                printf("%d, ",i);
+                char num_str[12];
+                snprintf(num_str, sizeof(num_str), "%d, ", i);
+                strcat(reaction, num_str);
+            }
+        }
+        log_execution(process->processID,lineKey, reaction);
+    }else if (strcmp(cmd, "writeFile") == 0) {
+        const char* filename = getProcessVar(process, arg1);
+        const char* data = getProcessVar(process, arg2);
+        FILE* f = fopen(filename, "w");
+        if (f) {
+            fputs(data, f);
+            fclose(f);
+            printf("Process %d wrote to file: %s\n", process->processID, filename);
+            sprintf(reaction,"Process %d wrote to file: %s\n", process->processID, filename);
+            log_execution(process->processID,lineKey, reaction);   
+        } else {
+            printf("Process %d failed to open file: %s\n", process->processID, filename);
+        }
+    }
+    for(int i = 0;i<readyCount;i++) readyQueue[i].queueTime++;
+    for(int i = 0;i<blockedCount;i++) blockedQueue[i].queueTime++;
+    clock1++;
+    process->programCounter++;
+    sync_process_to_list(process);
+    update_process_list();
+    update_ready_queue();
+    update_blocked_queue();
+    update_labels();
+    update_memory_display();
+}
+
+int getQuantum(int level) {
+    return 1 << level;
+}
+
+void loadProgramIntoMemory(const char* filename, PCB* process) {
+    FILE* file = fopen(filename, "r");
+    if (!file) {
+        printf("Failed to open %s\n", filename);
+        return;
+    }
+
+    char line[256], key[KEY_SIZE];
+    int lineNum = 0;
+    while (fgets(line, sizeof(line), file)) {
+        snprintf(key, sizeof(key), "line_%d", lineNum++);
+        setProcessVar(process, key, line);
+    }
+
+    fclose(file);
+}
+
+void schedule_MLFQ() {
+    //int clock = 0;
+    int finished = 0;
+    int totalProcesses = processCount;
+
+    while (finished < totalProcesses) {
+        for (int i = 0; i < readyCount; i++) {
+            if (readyQueue[i].arrivalTime == clock1) {
+                printf("Time %d: Process %d arrived", clock1, readyQueue[i].processID);
+                strcpy(readyQueue[i].state,"Ready");
+                readyQueues[readyQueue[i].priority][readyCounts[readyQueue[i].priority]++] = readyQueue[i];
+            }
+        }
+
+        int scheduled = 0;
+        for (int level = 0; level < LEVELS; level++) {
+            if (readyCounts[level] > 0) {
+                PCB* p = &readyQueues[level][0];
+                int q = getQuantum(level);
+                //printf("Time %d: Running Process %d at Level %d (q=%d)\n", clock, p->processID, level + 1, q);
+                for (int i = 0; i < q; i++) {
+                    execNextInstruction(p);
+                }
+
+                char lineKey[KEY_SIZE];
+                snprintf(lineKey, sizeof(lineKey), "line_%d", p->programCounter);
+                if (getProcessVar(p, lineKey)) {
+                    int nextLevel = (level < LEVELS - 1) ? level + 1 : level;
+                    readyQueues[nextLevel][readyCounts[nextLevel]++] = *p;
+                } else {
+                    printf("Process %d finished\n", p->processID);
+                    finished++;
+                }
+
+                for (int j = 1; j < readyCounts[level]; j++)
+                    readyQueues[level][j - 1] = readyQueues[level][j];
+                readyCounts[level]--;
+                scheduled = 1;
+                break;
+            }
+        }
+
+        if (!scheduled){
+            printf("Time %d: No process ready\n", clock1);
+            
+        }
+        //clock1++;
+    }
+}
+
+void schedule_FCFS() {
+    printf("\n===== FCFS Scheduler =====\n");
+    for (int i = 0; i < readyCount; i++) {
+        PCB *p = &readyQueue[i];
+        strcpy(p->state, "Running");
+        while (1) {
+            char lineKey[KEY_SIZE];
+            snprintf(lineKey, sizeof(lineKey), "line_%d", p->programCounter);
+            if (!getProcessVar(p, lineKey)) break;
+            execNextInstruction(p);
+        }
+        printf("Process %d finished.\n", p->processID);
+        strcpy(p->state, "Finished");
+        sync_process_to_list(p);
+        update_process_list();
+    }
+}
+
+void schedule_RR(int quantum) {
+    printf("\n===== Round Robin Scheduler (q = %d) =====\n", quantum);
+    while (readyCount > 0) {
+        PCB p = readyQueue[0];
+        readyQueue[0].queueTime=0;
+        for (int i = 1; i < readyCount; i++) readyQueue[i - 1] = readyQueue[i];
+        readyCount--;
+
+        for (int i = 0; i < quantum; i++) {
+            char lineKey[KEY_SIZE];
+            snprintf(lineKey, sizeof(lineKey), "line_%d", p.programCounter);
+            if (!getProcessVar(&p, lineKey)) break;
+            execNextInstruction(&p);
+        }
+        char lineKey[KEY_SIZE];
+        snprintf(lineKey, sizeof(lineKey), "line_%d", p.programCounter);
+        if (getProcessVar(&p, lineKey)) readyQueue[readyCount++] = p;
+        else printf("Process %d finished.\n", p.processID);
+    }
+}
+
+PCB createProcess(int id, int priority, int arrival, const char* file) {
+    PCB p;
+    p.processID = id;
+    p.priority = priority;
+    p.programCounter = 0;
+    p.arrivalTime = arrival;
+    p.queueTime=0;
+    strcpy(p.state, "New");
+    strcpy(p.programFile, file);
+
+    int base = (id-1) * 20;
+    p.lowerBound = base;
+    p.upperBound = base + 19;
+
+    for (int j = base; j <= base + 9; j++) {
+        memory[j].occupied = 0;
+    }
+
+    loadProgramIntoMemory(file, &p);
+    processList[processCount++]=p;
+    readyQueue[readyCount++]=p;
+    update_labels();
+    update_ready_queue();
+    update_blocked_queue();
+    update_memory_display();
+    return p;
+}
+
+//GUI
+
+// Struct for process configuration in the GUI
+typedef struct {
+    int id;
+    int arrivalTime;
+    char programPath[100];
+} GUIProcessConfig;
+
+void on_algorithm_selected(GtkComboBoxText *combo, gpointer label_ptr) {
+    const char *algorithm = gtk_combo_box_text_get_active_text(combo);
+    selectedAlgorithm = algorithm;
+    gtk_label_set_text(GTK_LABEL(label_ptr), algorithm);
+}
+
+// Function to create Main Dashboard panel
+GtkWidget *create_main_dashboard() {
+    GtkWidget *dashboard_panel = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_set_margin_start(dashboard_panel, 10);
+    gtk_widget_set_margin_end(dashboard_panel, 10);
+    gtk_widget_set_margin_top(dashboard_panel, 10);
+    gtk_widget_set_margin_bottom(dashboard_panel, 10);
+
+    //OVERVIEW
+    GtkWidget *overview_frame = gtk_frame_new("System Overview");
+    GtkWidget *overviewBox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 20);
+    gtk_container_set_border_width(GTK_CONTAINER(overviewBox), 10);
+
+    //-- Create labels with better formatting
+    totalProcessesLabel = gtk_label_new("Total Processes: 0");
+    clockCycleLabel = gtk_label_new("Clock Cycle: 0");
+    algorithmLabel = gtk_label_new(selectedAlgorithm);
+    
+    // Set label properties
+    gtk_label_set_xalign(GTK_LABEL(totalProcessesLabel), 0);
+    gtk_label_set_xalign(GTK_LABEL(clockCycleLabel), 0);
+    gtk_label_set_xalign(GTK_LABEL(algorithmLabel), 0);
+
+    //-- Pack labels into overview box
+    gtk_box_pack_start(GTK_BOX(overviewBox), totalProcessesLabel, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(overviewBox), clockCycleLabel, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(overviewBox), algorithmLabel, TRUE, TRUE, 0);
+    gtk_container_add(GTK_CONTAINER(overview_frame), overviewBox);
+    
+    //PROCESS LIST
+    GtkWidget *process_frame = gtk_frame_new("Process List");
+    GtkWidget *process_list_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+    gtk_container_set_border_width(GTK_CONTAINER(process_list_box), 10);
+    process_list_store = gtk_list_store_new(5, G_TYPE_INT, G_TYPE_STRING, G_TYPE_INT, G_TYPE_STRING, G_TYPE_INT);
+    GtkWidget *process_list_view = gtk_tree_view_new_with_model(GTK_TREE_MODEL(process_list_store));
+    
+    // Set tree view properties
+    gtk_tree_view_set_grid_lines(GTK_TREE_VIEW(process_list_view), GTK_TREE_VIEW_GRID_LINES_BOTH);
+    gtk_style_context_add_class(gtk_widget_get_style_context(process_list_view), "alternating-row-colors");
+
+    // Columns: ID, State, Priority, Memory Boundaries, Program Counter
+    GtkCellRenderer *renderer;
+    GtkTreeViewColumn *column;
+    renderer = gtk_cell_renderer_text_new();
+    
+    // Configure columns with better formatting
+    column = gtk_tree_view_column_new_with_attributes("ID", renderer, "text", 0, NULL);
+    gtk_tree_view_column_set_alignment(column, 0.5);
+    gtk_tree_view_append_column(GTK_TREE_VIEW(process_list_view), column);
+
+    column = gtk_tree_view_column_new_with_attributes("State", renderer, "text", 1, NULL);
+    gtk_tree_view_column_set_alignment(column, 0.5);
+    gtk_tree_view_append_column(GTK_TREE_VIEW(process_list_view), column);
+
+    column = gtk_tree_view_column_new_with_attributes("Priority", renderer, "text", 2, NULL);
+    gtk_tree_view_column_set_alignment(column, 0.5);
+    gtk_tree_view_append_column(GTK_TREE_VIEW(process_list_view), column);
+
+    column = gtk_tree_view_column_new_with_attributes("Memory", renderer, "text", 3, NULL);
+    gtk_tree_view_column_set_alignment(column, 0.5);
+    gtk_tree_view_append_column(GTK_TREE_VIEW(process_list_view), column);
+
+    column = gtk_tree_view_column_new_with_attributes("PC", renderer, "text", 4, NULL);
+    gtk_tree_view_column_set_alignment(column, 0.5);
+    gtk_tree_view_append_column(GTK_TREE_VIEW(process_list_view), column);
+
+    gtk_box_pack_start(GTK_BOX(process_list_box), process_list_view, TRUE, TRUE, 0);
+    gtk_container_add(GTK_CONTAINER(process_frame), process_list_box);
+
+    //QUEUE SECTION
+    GtkWidget *queue_frame = gtk_frame_new("Process Queues");
+    GtkWidget *queue_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_container_set_border_width(GTK_CONTAINER(queue_box), 10);
+
+    // Ready Queue
+    GtkWidget *ready_frame = gtk_frame_new("Ready Queue");
+    GtkWidget *ready_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+    gtk_container_set_border_width(GTK_CONTAINER(ready_box), 5);
+    ready_store = gtk_list_store_new(3, G_TYPE_INT, G_TYPE_STRING, G_TYPE_INT);
+    GtkWidget *ready_view = gtk_tree_view_new_with_model(GTK_TREE_MODEL(ready_store));
+    gtk_tree_view_set_grid_lines(GTK_TREE_VIEW(ready_view), GTK_TREE_VIEW_GRID_LINES_BOTH);
+    gtk_style_context_add_class(gtk_widget_get_style_context(ready_view), "alternating-row-colors");
+
+    // Configure ready queue columns
+    column = gtk_tree_view_column_new_with_attributes("ID", renderer, "text", 0, NULL);
+    gtk_tree_view_column_set_alignment(column, 0.5);
+    gtk_tree_view_append_column(GTK_TREE_VIEW(ready_view), column);
+
+    column = gtk_tree_view_column_new_with_attributes("Instruction", renderer, "text", 1, NULL);
+    gtk_tree_view_column_set_alignment(column, 0.5);
+    gtk_tree_view_append_column(GTK_TREE_VIEW(ready_view), column);
+
+    column = gtk_tree_view_column_new_with_attributes("Time in Queue", renderer, "text", 2, NULL);
+    gtk_tree_view_column_set_alignment(column, 0.5);
+    gtk_tree_view_append_column(GTK_TREE_VIEW(ready_view), column);
+
+    gtk_box_pack_start(GTK_BOX(ready_box), ready_view, TRUE, TRUE, 0);
+    gtk_container_add(GTK_CONTAINER(ready_frame), ready_box);
+
+    // Blocked Queue
+    GtkWidget *blocked_frame = gtk_frame_new("Blocked Queue");
+    GtkWidget *blocked_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+    gtk_container_set_border_width(GTK_CONTAINER(blocked_box), 5);
+
+    blocked_store = gtk_list_store_new(3, G_TYPE_INT, G_TYPE_STRING, G_TYPE_INT);
+    GtkWidget *blocked_view = gtk_tree_view_new_with_model(GTK_TREE_MODEL(blocked_store));
+    gtk_tree_view_set_grid_lines(GTK_TREE_VIEW(blocked_view), GTK_TREE_VIEW_GRID_LINES_BOTH);
+    gtk_style_context_add_class(gtk_widget_get_style_context(blocked_view), "alternating-row-colors");
+
+    // Configure blocked queue columns
+    column = gtk_tree_view_column_new_with_attributes("ID", renderer, "text", 0, NULL);
+    gtk_tree_view_column_set_alignment(column, 0.5);
+    gtk_tree_view_append_column(GTK_TREE_VIEW(blocked_view), column);
+
+    column = gtk_tree_view_column_new_with_attributes("Instruction", renderer, "text", 1, NULL);
+    gtk_tree_view_column_set_alignment(column, 0.5);
+    gtk_tree_view_append_column(GTK_TREE_VIEW(blocked_view), column);
+
+    column = gtk_tree_view_column_new_with_attributes("Time in Queue", renderer, "text", 2, NULL);
+    gtk_tree_view_column_set_alignment(column, 0.5);
+    gtk_tree_view_append_column(GTK_TREE_VIEW(blocked_view), column);
+
+    gtk_box_pack_start(GTK_BOX(blocked_box), blocked_view, TRUE, TRUE, 0);
+    gtk_container_add(GTK_CONTAINER(blocked_frame), blocked_box);
+
+    gtk_box_pack_start(GTK_BOX(queue_box), ready_frame, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(queue_box), blocked_frame, TRUE, TRUE, 0);
+    gtk_container_add(GTK_CONTAINER(queue_frame), queue_box);
+
+    // Add sections to dashboard
+    gtk_box_pack_start(GTK_BOX(dashboard_panel), overview_frame, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(dashboard_panel), process_frame, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(dashboard_panel), queue_frame, TRUE, TRUE, 0);
+
+    return dashboard_panel;
+}
+
+
+
+void startSimulation(GtkWidget *widget, gpointer data) {
+    printf("Simulation Started!\n");
+    run_selected_scheduler();
+}
+
+void stopSimulation(GtkWidget *widget, gpointer data) {
+   
+    on_stop_clicked(widget,data);
+}
+
+void resetSimulation(GtkWidget *widget, gpointer data) {
+    on_stop_clicked(widget, data);
+    
+    // Reset all counters
+    clock1 = 0;
+    clock_cycle = 0;
+    processCount = 0;
+    readyCount = 0;
+    blockedCount = 0;
+    rr_current_quanta_used = 0;
+    current_quanta_used = 0;
+    
+    // Clear all queues and process lists
+    memset(processList, 0, sizeof(processList));
+    memset(readyQueue, 0, sizeof(readyQueue));
+    memset(blockedQueue, 0, sizeof(blockedQueue));
+    
+    // Reset MLFQ levels
+    for (int i = 0; i < LEVELS; i++) {
+        readyCounts[i] = 0;
+        memset(readyQueues[i], 0, sizeof(readyQueues[i]));
+    }
+    
+    // Reset mutexes
+    userInputMutex.locked = 0;
+    userInputMutex.blockedCount = 0;
+    userOutputMutex.locked = 0;
+    userOutputMutex.blockedCount = 0;
+    fileMutex.locked = 0;
+    fileMutex.blockedCount = 0;
+    
+    // Clear memory
+    initMemory();
+    
+    // Reset GUI elements
+    gtk_entry_set_text(GTK_ENTRY(quantumEntry), "");
+    gtk_label_set_text(GTK_LABEL(algorithmLabel), "FCFS");
+    selectedAlgorithm = "FCFS";
+    
+    // Clear logs
+    gtk_text_buffer_set_text(log_buffer, "", -1);
+    gtk_text_buffer_set_text(event_buffer, "", -1);
+    
+    // Update all displays
+    update_labels();
+    update_process_list();
+    update_ready_queue();
+    update_blocked_queue();
+    update_memory_display();
+    
+    append_to_event("Simulation fully reset");
+    log_execution(0, "System reset", "All queues and memory cleared");
+}
+
+// Function to create Scheduler Control Panel
+GtkWidget *create_scheduler_control_panel() {
+    GtkWidget *control_frame = gtk_frame_new("Scheduler Control");
+    GtkWidget *controlPanel = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_container_set_border_width(GTK_CONTAINER(controlPanel), 10);
+
+    // Algorithm Selection
+    GtkWidget *algo_frame = gtk_frame_new("Scheduling Algorithm");
+    GtkWidget *algo_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
+    gtk_container_set_border_width(GTK_CONTAINER(algo_box), 5);
+
+    GtkWidget *schedulerDropdown = gtk_combo_box_text_new();
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(schedulerDropdown), "First Come First Serve");
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(schedulerDropdown), "Round Robin");
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(schedulerDropdown), "Multilevel Feedback Queue");
+    g_signal_connect(schedulerDropdown, "changed", G_CALLBACK(on_algorithm_selected), NULL);
+    gtk_box_pack_start(GTK_BOX(algo_box), schedulerDropdown, FALSE, FALSE, 0);
+    gtk_container_add(GTK_CONTAINER(algo_frame), algo_box);
+
+    // Control Buttons
+    GtkWidget *button_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
+
+    GtkWidget *startButton = gtk_button_new_with_label("Start");
+    GtkWidget *stopButton = gtk_button_new_with_label("Stop");
+    GtkWidget *resetButton = gtk_button_new_with_label("Reset");
+
+    gtk_container_add(GTK_CONTAINER(button_box), startButton);
+    gtk_container_add(GTK_CONTAINER(button_box), stopButton);
+    gtk_container_add(GTK_CONTAINER(button_box), resetButton);
+
+    // Quantum Entry
+    GtkWidget *quantum_frame = gtk_frame_new("Round Robin Quantum");
+    GtkWidget *quantum_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
+    gtk_container_set_border_width(GTK_CONTAINER(quantum_box), 5);
+
+    quantumEntry = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(quantumEntry), "Set Quantum Value");
+    gtk_box_pack_start(GTK_BOX(quantum_box), quantumEntry, FALSE, FALSE, 0);
+    gtk_container_add(GTK_CONTAINER(quantum_frame), quantum_box);
+
+    // Pack everything into control panel
+    gtk_box_pack_start(GTK_BOX(controlPanel), algo_frame, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(controlPanel), button_box, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(controlPanel), quantum_frame, FALSE, FALSE, 0);
+
+    g_signal_connect(startButton, "clicked", G_CALLBACK(startSimulation), NULL);
+    g_signal_connect(stopButton, "clicked", G_CALLBACK(stopSimulation), NULL);
+    g_signal_connect(resetButton, "clicked", G_CALLBACK(resetSimulation), NULL);
+    g_signal_connect(schedulerDropdown, "changed", G_CALLBACK(on_algorithm_selected), algorithmLabel);
+
+    gtk_container_add(GTK_CONTAINER(control_frame), controlPanel);
+    return control_frame;
+}
+
+// Function to create Resource Management Panel
+GtkWidget *create_resource_management_panel() {
+    GtkWidget *resource_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    GtkWidget *resource_label = gtk_label_new("Resource Management");
+
+    // Grouped Mutex Status
+    GtkWidget *mutex_status_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+    user_input_label = gtk_label_new("User Input: Free");
+    user_output_label = gtk_label_new("User Output: Free");
+    file_label = gtk_label_new("File Access: Free");
+
+    gtk_box_pack_start(GTK_BOX(mutex_status_box), user_input_label, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(mutex_status_box), user_output_label, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(mutex_status_box), file_label, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(resource_box), resource_label, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(resource_box), mutex_status_box, FALSE, FALSE, 0);
+
+    blocked_resource_store = gtk_list_store_new(3, G_TYPE_INT, G_TYPE_STRING, G_TYPE_INT);
+    GtkWidget *blocked_resource_view = gtk_tree_view_new_with_model(GTK_TREE_MODEL(blocked_resource_store));
+
+    // Create columns: Process ID, Waiting Resource, Priority
+    GtkCellRenderer *renderer = gtk_cell_renderer_text_new();
+    GtkTreeViewColumn *column;
+
+    column = gtk_tree_view_column_new_with_attributes("Process ID", renderer, "text", 0, NULL);
+    gtk_tree_view_append_column(GTK_TREE_VIEW(blocked_resource_view), column);
+
+    column = gtk_tree_view_column_new_with_attributes("Resource", renderer, "text", 1, NULL);
+    gtk_tree_view_append_column(GTK_TREE_VIEW(blocked_resource_view), column);
+
+    column = gtk_tree_view_column_new_with_attributes("Priority", renderer, "text", 2, NULL);
+    gtk_tree_view_append_column(GTK_TREE_VIEW(blocked_resource_view), column);
+
+    gtk_box_pack_start(GTK_BOX(resource_box), blocked_resource_view, TRUE, TRUE, 0);
+
+    return resource_box;
+}
+
+// Function to create Memory Visualization Panel
+GtkWidget *create_memory_visualization_panel() {
+    GtkWidget *memory_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    GtkWidget *memory_label = gtk_label_new("Memory Allocation");
+    gtk_box_pack_start(GTK_BOX(memory_box), memory_label, FALSE, FALSE, 0);
+
+    // Create scrolled window
+    GtkWidget *scrolled_window = gtk_scrolled_window_new(NULL, NULL);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scrolled_window),
+                                 GTK_POLICY_AUTOMATIC,
+                                 GTK_POLICY_AUTOMATIC);
+
+    // Create tree view
+    memory_store = gtk_list_store_new(4, G_TYPE_INT, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING);
+    GtkWidget *memory_view = gtk_tree_view_new_with_model(GTK_TREE_MODEL(memory_store));
+    
+    // Add columns
+    GtkCellRenderer *renderer = gtk_cell_renderer_text_new();
+    GtkTreeViewColumn *column;
+
+    column = gtk_tree_view_column_new_with_attributes("Index", renderer, "text", 0, NULL);
+    gtk_tree_view_append_column(GTK_TREE_VIEW(memory_view), column);
+
+    column = gtk_tree_view_column_new_with_attributes("Key", renderer, "text", 1, NULL);
+    gtk_tree_view_append_column(GTK_TREE_VIEW(memory_view), column);
+
+    column = gtk_tree_view_column_new_with_attributes("Value", renderer, "text", 2, NULL);
+    gtk_tree_view_append_column(GTK_TREE_VIEW(memory_view), column);
+
+    column = gtk_tree_view_column_new_with_attributes("Status", renderer, "text", 3, NULL);
+    gtk_tree_view_append_column(GTK_TREE_VIEW(memory_view), column);
+
+    gtk_container_add(GTK_CONTAINER(scrolled_window), memory_view);
+    gtk_box_pack_start(GTK_BOX(memory_box), scrolled_window, TRUE, TRUE, 0);
+
+    return memory_box;
+}
+typedef struct {
+    GtkTextBuffer *buffer;
+    GtkWidget *view;
+} LogComponent;
+
+// Global log components
+static LogComponent exec_log = {NULL, NULL};
+static LogComponent event_log = {NULL, NULL};
+
+void init_logging_system(GtkWidget *log_view) {
+    // Initialize execution log
+    exec_log.buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(log_view));
+    exec_log.view = log_view;
+    
+    // Configure text views
+    gtk_text_view_set_editable(GTK_TEXT_VIEW(log_view), FALSE);
+    gtk_text_view_set_cursor_visible(GTK_TEXT_VIEW(log_view), FALSE);
+    
+    GtkTextTagTable *tag_table = gtk_text_buffer_get_tag_table(exec_log.buffer);
+    GtkTextTag *pid_tag = gtk_text_tag_new("pid");
+    g_object_set(pid_tag, "weight", PANGO_WEIGHT_BOLD, NULL);
+    gtk_text_tag_table_add(tag_table, pid_tag);
+
+    // Create instruction tag (normal)
+    GtkTextTag *instr_tag = gtk_text_tag_new("instruction");
+    gtk_text_tag_table_add(tag_table, instr_tag);
+
+    // Create reaction tag (blue)
+    GtkTextTag *react_tag = gtk_text_tag_new("reaction");
+    g_object_set(react_tag, "foreground", "blue", NULL);
+    gtk_text_tag_table_add(tag_table, react_tag);
+}
+void log_execution(int pid, const char *instruction, const char *reaction) {
+    GtkTextIter iter;
+    gtk_text_buffer_get_end_iter(exec_log.buffer, &iter);
+    
+    // Process ID column
+    gchar pid_str[16];
+    snprintf(pid_str, sizeof(pid_str), "P%-5d\t", pid);
+    gtk_text_buffer_insert_with_tags_by_name(exec_log.buffer, &iter, pid_str, -1, "pid", NULL);
+    
+    // Instruction column
+    gtk_text_buffer_insert_with_tags_by_name(exec_log.buffer, &iter, instruction, -1, "instruction", NULL);
+    gtk_text_buffer_insert(exec_log.buffer, &iter, "\t", -1);
+    
+    // System Reaction column
+    if (reaction && reaction[0]) {
+        gtk_text_buffer_insert_with_tags_by_name(exec_log.buffer, &iter, reaction, -1, "reaction", NULL);
+    }
+    
+    gtk_text_buffer_insert(exec_log.buffer, &iter, "\n", -1);
+    
+    // Auto-scroll
+    gtk_text_view_scroll_to_mark(GTK_TEXT_VIEW(exec_log.view),
+                               gtk_text_buffer_get_insert(exec_log.buffer),
+                               0.0, TRUE, 0.0, 1.0);
+}
+
+
+// Generic helper function to append a message to any GtkTextBuffer
+void append_to_log(GtkTextBuffer *buffer, const char *msg) {
+    GtkTextIter end;
+    gtk_text_buffer_get_end_iter(buffer, &end);
+    gtk_text_buffer_insert(buffer, &end, msg, -1);
+    gtk_text_buffer_insert(buffer, &end, "\n", -1);
+}
+
+// Helper function to append a message to the Event Messages
+void append_to_event(const char *message) {
+    GtkTextIter end;
+    gtk_text_buffer_get_end_iter(event_buffer, &end);
+    gtk_text_buffer_insert(event_buffer, &end, message, -1);
+    gtk_text_buffer_insert(event_buffer, &end, "\n", -1);
+}
+
+void on_add_process_clicked(GtkWidget *widget, gpointer data) {
+    GtkWidget *dialog = gtk_file_chooser_dialog_new("Choose Program File",
+        GTK_WINDOW(data),
+        GTK_FILE_CHOOSER_ACTION_OPEN,
+        "_Cancel", GTK_RESPONSE_CANCEL,
+        "_Open", GTK_RESPONSE_ACCEPT,
+        NULL);
+
+    if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
+        char *filename = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog));
+
+        // Prompt for arrival time
+        GtkWidget *arrivalDialog = gtk_dialog_new_with_buttons(
+            "Arrival Time",
+            GTK_WINDOW(data),
+            GTK_DIALOG_MODAL,
+            "OK", GTK_RESPONSE_OK,
+            "Cancel", GTK_RESPONSE_CANCEL,
+            NULL
+        );
+
+        GtkWidget *content_area = gtk_dialog_get_content_area(GTK_DIALOG(arrivalDialog));
+        GtkWidget *entry = gtk_entry_new();
+        gtk_box_pack_start(GTK_BOX(content_area), entry, TRUE, TRUE, 0);
+        gtk_widget_show_all(arrivalDialog);
+
+        if (gtk_dialog_run(GTK_DIALOG(arrivalDialog)) == GTK_RESPONSE_OK) {
+            const char *arrivalStr = gtk_entry_get_text(GTK_ENTRY(entry));
+            int arrival = atoi(arrivalStr);
+
+            // Store process
+            createProcess(processCount+1,processCount+1, arrival, filename);
+
+            // Update event log
+            char event_msg[256];
+            snprintf(event_msg, sizeof(event_msg), "Added Process %d: %s (Arrival: %d)", 
+                    processCount, filename, arrival);
+            append_to_event(event_msg);
+            update_process_list();
+        }
+
+        gtk_widget_destroy(arrivalDialog);
+        g_free(filename);
+    }
+
+    gtk_widget_destroy(dialog);
+}
+
+void schedule_RR_step() {
+    if (readyCount == 0) {
+        is_running = FALSE;
+        append_to_event("All processes completed");
+        return;
+    }
+
+    // Get quantum
+    const char *quantum_text = gtk_entry_get_text(GTK_ENTRY(quantumEntry));
+    int rr_quantum = atoi(quantum_text);
+    if (rr_quantum <= 0) rr_quantum = 2;
+
+    // Run current process
+    PCB current = readyQueue[0];
+    execNextInstruction(&current);
+    rr_current_quanta_used++;
+
+    // Increment time for other waiting processes
+    for (int i = 1; i < readyCount; i++) {
+        readyQueue[i].queueTime++;
+    }
+
+    // Check if done
+    char lineKey[KEY_SIZE];
+    snprintf(lineKey, sizeof(lineKey), "line_%d", current.programCounter);
+    int process_finished = !getProcessVar(&current, lineKey);
+
+    // Remove current from queue
+    for (int i = 1; i < readyCount; i++) {
+        readyQueue[i - 1] = readyQueue[i];
+    }
+    readyCount--;
+
+    // Re-add if not finished
+    if (!process_finished && strcmp(current.state, "Blocked") != 0) {
+        current.queueTime = 0;
+        readyQueue[readyCount++] = current;
+        char msg[100];
+        snprintf(msg, sizeof(msg), "Process %d preempted", current.processID);
+        append_to_event(msg);
+    } else if (process_finished) {
+        strcpy(current.state, "Finished");
+        char msg[100];
+        snprintf(msg, sizeof(msg), "Process %d completed", current.processID);
+        append_to_event(msg);
+    }
+
+    rr_current_quanta_used = 0;
+}
+
+void schedule_MLFQ_step() {
+    // Check for arriving processes
+    for (int i = 0; i < processCount; i++) {
+        if (processList[i].arrivalTime == clock_cycle) {
+            int priority = processList[i].priority;
+            if (priority >= MLFQ_LEVELS) priority = MLFQ_LEVELS - 1;
+            
+            readyQueues[priority][level_counts[priority]++] = processList[i];
+            char msg[100];
+            snprintf(msg, sizeof(msg), "Process %d arrived (Priority %d)", 
+                    processList[i].processID, priority);
+            append_to_event(msg);
+        }
+    }
+
+    // Find highest priority non-empty queue
+    current_level = -1;
+    for (int lvl = 0; lvl < MLFQ_LEVELS; lvl++) {
+        if (level_counts[lvl] > 0) {
+            current_level = lvl;
+            break;
+        }
+    }
+
+    if (current_level == -1) {
+        is_running = FALSE;
+        append_to_event("All processes completed");
+        return;
+    }
+
+    // Get current process
+    PCB* current = &readyQueues[current_level][0];
+    execNextInstruction(current);
+    current_quanta_used++;
+
+    char lineKey[KEY_SIZE];
+    snprintf(lineKey, sizeof(lineKey), "line_%d", current->programCounter);
+    int process_finished = !getProcessVar(current, lineKey);
+
+    if (process_finished || current_quanta_used >= level_quantums[current_level]) {
+        // Remove from current queue
+        for (int i = 1; i < level_counts[current_level]; i++) {
+            readyQueues[current_level][i-1] = readyQueues[current_level][i];
+        }
+        level_counts[current_level]--;
+
+        if (!process_finished) {
+            // Demote to lower priority (if not at lowest)
+            int new_level = (current_level < MLFQ_LEVELS-1) ? current_level+1 : current_level;
+            readyQueues[new_level][level_counts[new_level]++] = *current;
+            
+            char msg[100];
+            snprintf(msg, sizeof(msg), 
+                    "Process %d demoted to level %d", 
+                    current->processID, new_level);
+            append_to_event(msg);
+        } else {
+            char msg[100];
+            snprintf(msg, sizeof(msg), "Process %d completed", current->processID);
+            append_to_event(msg);
+        }
+        current_quanta_used = 0;
+    }
+}
+
+void simulate_one_cycle() {
+    if (!is_running) return;
+
+    // Execute one cycle of the scheduler
+    if (strcmp(selectedAlgorithm, "First Come First Serve") == 0) {
+        if (readyCount > 0) {
+            PCB* current = &readyQueue[0];
+            strcpy(current->state, "Running");
+            execNextInstruction(current);
+            
+            // Check if process finished
+            char lineKey[KEY_SIZE];
+            snprintf(lineKey, sizeof(lineKey), "line_%d", current->programCounter);
+            if (!getProcessVar(current, lineKey)) {
+                // Process finished
+                strcpy(current->state, "Finished");
+                sync_process_to_list(current);
+                update_process_list();
+                for (int i = 1; i < readyCount; i++) {
+                    readyQueue[i-1] = readyQueue[i];
+                }
+                readyCount--;
+            }
+        }
+    }
+    else if (strcmp(selectedAlgorithm, "Round Robin") == 0) {
+        schedule_RR_step();
+    }else if(strcmp(selectedAlgorithm, "Multilevel Feedback Queue")){
+        schedule_MLFQ_step();
+    }
+
+    clock_cycle++;
+    update_labels();
+    update_process_list();
+    update_ready_queue();
+    update_blocked_queue();
+    update_memory_display();
+}
+
+void on_step_clicked(GtkWidget *widget, gpointer data) {
+    is_running = TRUE;
+    simulate_one_cycle();
+    is_running = FALSE;
+}
+
+gboolean auto_execute(gpointer data) {
+    if (!is_running) return FALSE;
+
+    simulate_one_cycle();
+
+    if (0) { // TODO: Replace 0 with your 'all processes done' condition
+        is_running = FALSE;
+        return FALSE;  // Stop timer
+    }
+
+    return TRUE;  // Continue timer
+}
+
+void on_auto_clicked(GtkWidget *widget, gpointer data) {
+    if (!is_running) {
+        is_running = TRUE;
+        //g_timeout_add(1000, auto_execute, NULL);  // 1000 ms = 1 sec
+    }
+}
+
+void on_stop_clicked(GtkWidget *widget, gpointer data) {
+    if (!is_running && !auto_mode) {
+        append_to_event("No simulation running to stop");
+        return;
+    }
+    if (auto_timer_id != 0) {
+        g_source_remove(auto_timer_id);
+        auto_timer_id = 0;
+    }
+    
+    is_running = FALSE;
+    auto_mode = FALSE;
+    
+    // Update GUI to reflect stopped state
+    update_labels();
+    update_process_list();
+    update_ready_queue();
+    update_blocked_queue();
+    update_memory_display();
+    
+    append_to_event("Simulation stopped by user");
+}
+
+void sync_process_to_list(PCB *p) {
+    for (int i = 0; i < processCount; i++) {
+        if (processList[i].processID == p->processID) {
+            processList[i] = *p;
+            break;
+        }
+    }
+}
+
+void update_process_list() {
+    if (!GTK_IS_LIST_STORE(process_list_store)) {
+        g_warning("Process list store not initialized!");
+        return;
+    }
+    // Clear the current list
+    gtk_list_store_clear(process_list_store);
+    
+    GtkTreeIter iter;
+    
+    
+    for (int i = 0; i < processCount; i++) {
+        char memory_str[50];
+        sprintf(memory_str, "%d - %d", processList[i].lowerBound, processList[i].upperBound);
+        gtk_list_store_append(process_list_store, &iter);
+        gtk_list_store_set(process_list_store, &iter,
+            0, processList[i].processID,               // Process ID
+            1, processList[i].state, // State
+            2, processList[i].priority,          // Priority
+            3, memory_str, // Memory bounds
+            4, processList[i].programCounter,    // Program Counter
+            -1);
+    }
+}
+
+void update_ready_queue() {
+    gtk_list_store_clear(ready_store);
+    
+    GtkTreeIter iter;
+
+    for(int i = 0; i < readyCount; i++){
+        if(readyQueue[i].processID == 0) continue;
+        char lineKey[KEY_SIZE];
+        snprintf(lineKey, sizeof(lineKey), "line_%d", readyQueue[i].programCounter);
+        gtk_list_store_append(ready_store, &iter);
+        gtk_list_store_set(ready_store, &iter,
+            0, readyQueue[i].processID,               // Process ID
+            1, getProcessVar(&readyQueue[i],lineKey), // Current instruction
+            2, readyQueue[i].queueTime,             // Time in queue
+            -1);
+    }
+}
+
+void update_blocked_queue() {
+    gtk_list_store_clear(blocked_store);
+    
+    GtkTreeIter iter;
+    for(int i = 0; i < blockedCount; i++){
+        char lineKey[KEY_SIZE];
+        snprintf(lineKey, sizeof(lineKey), "line_%d", blockedQueue[i].programCounter);
+        gtk_list_store_append(blocked_store, &iter);
+        gtk_list_store_set(blocked_store, &iter,
+            0, blockedQueue[i].processID,               // Process ID
+            1, getProcessVar(&blockedQueue[i],lineKey), // Current instruction
+            2, blockedQueue[i].queueTime,             // Time in queue
+            -1);
+    }
+}
+
+void update_resource_panel() {
+    // Update labels
+    gtk_label_set_text(GTK_LABEL(user_input_label), userInputMutex.locked ? "User Input: Locked" : "User Input: Free");
+    gtk_label_set_text(GTK_LABEL(user_output_label), userOutputMutex.locked ? "User Output: Locked" : "User Output: Free");
+    gtk_label_set_text(GTK_LABEL(file_label), fileMutex.locked ? "File Access: Locked" : "File Access: Free");
+
+    // Update blocked resource table
+    gtk_list_store_clear(blocked_resource_store);
+
+    GtkTreeIter iter;
+
+    // Helper macro to insert blocked processes from a mutex
+    #define ADD_BLOCKED_ENTRIES(mutex, resourceName) \
+        for (int i = 0; i < mutex.blockedCount; i++) { \
+            gtk_list_store_append(blocked_resource_store, &iter); \
+            gtk_list_store_set(blocked_resource_store, &iter, \
+                0, mutex.blockedQueue[i]->processID, \
+                1, resourceName, \
+                2, mutex.blockedQueue[i]->priority, \
+                -1); \
+        }
+
+    ADD_BLOCKED_ENTRIES(userInputMutex, "userInput");
+    ADD_BLOCKED_ENTRIES(userOutputMutex, "userOutput");
+    ADD_BLOCKED_ENTRIES(fileMutex, "file");
+
+    #undef ADD_BLOCKED_ENTRIES
+}
+
+void update_labels() {
+    // Update clock label
+    char clock_text[50];
+    snprintf(clock_text, sizeof(clock_text), "Clock: %d", clock1);
+    gtk_label_set_text(GTK_LABEL(clockCycleLabel), clock_text);
+    
+    // Update process count label
+    char count_text[50];
+    snprintf(count_text, sizeof(count_text), "Processes: %d", processCount);
+    gtk_label_set_text(GTK_LABEL(totalProcessesLabel), count_text);
+    
+    // Force GUI refresh
+    while (gtk_events_pending())
+        gtk_main_iteration();
+}
+
+void update_memory_display() {
+    if (memory_store == NULL) {
+        g_warning("Memory store not initialized!");
+        return;
+    }
+
+    // Clear existing entries
+    gtk_list_store_clear(memory_store);
+
+    // Add memory cells
+    GtkTreeIter iter;
+    for (int i = 0; i < MEMORY_SIZE; i++) {
+        gtk_list_store_append(memory_store, &iter);
+        gtk_list_store_set(memory_store, &iter,
+            0, i,  // Address
+            1, memory[i].occupied ? memory[i].key : "",  // Key
+            2, memory[i].occupied ? memory[i].value : "",  // Value
+            3, memory[i].occupied ? "Used" : "Free",  // Status
+            -1);
+    }
+}
+
+void run_selected_scheduler() {
+    const char *algorithm = selectedAlgorithm;
+    const char *quantum_text = gtk_entry_get_text(GTK_ENTRY(quantumEntry));
+    int quantum = atoi(quantum_text);
+    
+    // Reset simulation state
+    clock1 = 0;
+    update_labels();
+
+    if(!is_running) return;
+    
+    if (strstr(algorithm, "First Come First Serve")) {
+        append_to_event("Starting FCFS scheduler");
+        schedule_FCFS();
+    } 
+    else if (strstr(algorithm, "Round Robin")) {
+        append_to_event("Starting Round Robin scheduler with quantum=");
+        char msg[100];
+        snprintf(msg, sizeof(msg), "Quantum set to %d", quantum);
+        append_to_event(msg);
+        schedule_RR(quantum);
+    }
+    else if (strstr(algorithm, "Multilevel Feedback Queue")) {
+        append_to_event("Starting MLFQ scheduler");
+        schedule_MLFQ();
+    }
+    
+    append_to_event("Scheduler completed");
+    update_process_list();
+    update_ready_queue();
+    update_blocked_queue();
+}
+
+int main(int argc, char *argv[]) {
+    GtkWidget *window;
+    gtk_init(&argc, &argv);
+
+    window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    gtk_window_set_title(GTK_WINDOW(window), "Scheduler Simulation");
+    gtk_window_set_default_size(GTK_WINDOW(window), 1800, 1100);
+    g_signal_connect(window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
+
+
+    // Set window background color and padding using CSS
+    GtkCssProvider *css_provider = gtk_css_provider_new();
+    gtk_css_provider_load_from_data(css_provider,
+        "label.title { font-size: 22px; font-family: 'Arial'; font-weight: bold; color: #2c3e50; }\n"
+        "label.section { font-size: 16px; font-family: 'Arial'; font-weight: bold; color: #2980b9; }\n"
+        "label.column { font-size: 13px; font-family: 'Arial'; font-weight: bold; color: #555; }\n"
+        "button { background: #2980b9; color: #fff; font-weight: bold; border-radius: 6px; padding: 6px 16px; font-family: 'Arial'; font-size: 14px; }\n"
+        "button:hover { background: #3498db; }\n"
+        , -1, NULL);
+    gtk_style_context_add_provider_for_screen(
+        gdk_screen_get_default(),
+        GTK_STYLE_PROVIDER(css_provider),
+        GTK_STYLE_PROVIDER_PRIORITY_USER
+    );
+
+    // Main container with padding
+    GtkWidget *main_container = gtk_box_new(GTK_ORIENTATION_VERTICAL, 16);
+    gtk_widget_set_margin_top(main_container, 16);
+    gtk_widget_set_margin_bottom(main_container, 16);
+    gtk_widget_set_margin_start(main_container, 16);
+    gtk_widget_set_margin_end(main_container, 16);
+
+    // Dashboard panel title
+    GtkWidget *dashboard_title = gtk_label_new("Scheduler Dashboard");
+    gtk_style_context_add_class(gtk_widget_get_style_context(dashboard_title), "title");
+    gtk_box_pack_start(GTK_BOX(main_container), dashboard_title, FALSE, FALSE, 0);
+
+    // Create Main Layout
+    GtkWidget *content_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    GtkWidget *dashboard_panel = create_main_dashboard();
+    GtkWidget *control_panel = create_scheduler_control_panel();
+    GtkWidget *resource_panel = create_resource_management_panel();
+    memory_panel = create_memory_visualization_panel();
+
+    update_process_list();
+    update_labels();
+    update_ready_queue();
+    update_blocked_queue();
+    update_memory_display();
+
+    // --- Log & Console Panel ---
+    GtkWidget *log_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_widget_set_size_request(log_box, 400, -1); // Set fixed width for log box
+
+    
+
+    // Execution Log
+    GtkWidget *log_label = gtk_label_new("Execution Log");
+    gtk_style_context_add_class(gtk_widget_get_style_context(log_label), "section");
+    
+    // Add column labels for the log
+    GtkWidget *log_columns_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *log_pid_label = gtk_label_new("Process ID");
+    GtkWidget *log_instr_label = gtk_label_new("Instruction");
+    GtkWidget *log_react_label = gtk_label_new("System Reaction");
+    
+    gtk_style_context_add_class(gtk_widget_get_style_context(log_pid_label), "column");
+    gtk_style_context_add_class(gtk_widget_get_style_context(log_instr_label), "column");
+    gtk_style_context_add_class(gtk_widget_get_style_context(log_react_label), "column");
+    
+    gtk_box_pack_start(GTK_BOX(log_columns_box), log_pid_label, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(log_columns_box), log_instr_label, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(log_columns_box), log_react_label, TRUE, TRUE, 0);
+
+    GtkWidget *log_view = gtk_text_view_new();
+    gtk_text_view_set_editable(GTK_TEXT_VIEW(log_view), FALSE);
+    gtk_text_view_set_cursor_visible(GTK_TEXT_VIEW(log_view), FALSE);
+    GtkWidget *log_scroll = gtk_scrolled_window_new(NULL, NULL);
+    gtk_container_add(GTK_CONTAINER(log_scroll), log_view);
+    gtk_widget_set_size_request(log_scroll, -1, 100); // Reduced height for log view
+    // Initialize the logging system
+    init_logging_system(log_view);
+
+    // Add test logs
+    log_execution(0, "System initialized", "Ready");
+
+    // Event Messages
+    GtkWidget *event_label = gtk_label_new("Event Messages");
+    gtk_style_context_add_class(gtk_widget_get_style_context(event_label), "section");
+    
+    GtkWidget *event_view = gtk_text_view_new();
+    gtk_text_view_set_editable(GTK_TEXT_VIEW(event_view), FALSE);
+    gtk_text_view_set_cursor_visible(GTK_TEXT_VIEW(event_view), FALSE);
+    GtkWidget *event_scroll = gtk_scrolled_window_new(NULL, NULL);
+    gtk_container_add(GTK_CONTAINER(event_scroll), event_view);
+    gtk_widget_set_size_request(event_scroll, -1, 80); // Reduced height for event view
+
+    // Pack into log box
+    gtk_box_pack_start(GTK_BOX(log_box), log_label, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(log_box), log_columns_box, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(log_box), log_scroll, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(log_box), event_label, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(log_box), event_scroll, FALSE, FALSE, 0);
+
+    // Add Process Button
+    GtkWidget *add_btn = gtk_button_new_with_label("Add Process");
+    g_signal_connect(add_btn, "clicked", G_CALLBACK(on_add_process_clicked), window);
+    gtk_box_pack_start(GTK_BOX(log_box), add_btn, FALSE, FALSE, 5);
+
+    // Control buttons in a horizontal box
+    GtkWidget *controls_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *step_btn = gtk_button_new_with_label("Step-by-Step");
+    g_signal_connect(step_btn, "clicked", G_CALLBACK(on_step_clicked), NULL);
+    GtkWidget *auto_btn = gtk_button_new_with_label("Auto Execute");
+    g_signal_connect(auto_btn, "clicked", G_CALLBACK(on_auto_clicked), NULL);
+    GtkWidget *stop_btn = gtk_button_new_with_label("Stop");
+    g_signal_connect(stop_btn, "clicked", G_CALLBACK(on_stop_clicked), NULL);
+    gtk_box_pack_start(GTK_BOX(controls_box), step_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(controls_box), auto_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(controls_box), stop_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(log_box), controls_box, FALSE, FALSE, 5);
+
+    // Add Panels to Main Window
+    gtk_box_pack_start(GTK_BOX(content_box), dashboard_panel, TRUE, TRUE, 5);
+    gtk_box_pack_start(GTK_BOX(content_box), control_panel, FALSE, FALSE, 5);
+    gtk_box_pack_start(GTK_BOX(content_box), resource_panel, FALSE, FALSE, 5);
+    gtk_box_pack_start(GTK_BOX(content_box), memory_panel, FALSE, FALSE, 5);
+    gtk_box_pack_start(GTK_BOX(content_box), log_box, FALSE, FALSE, 5);
+
+    gtk_box_pack_start(GTK_BOX(main_container), content_box, TRUE, TRUE, 0);
+    gtk_container_add(GTK_CONTAINER(window), main_container);
+
+    log_buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(log_view));
+    event_buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(event_view));
+
+    gtk_widget_show_all(window);
+    gtk_main();
+
+
+    initMemory();
+    return 0;
+}
